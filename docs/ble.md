@@ -143,6 +143,14 @@ save. Note NVS caps key names at 15 characters, which is why they read
 | `control_ws` | `true` | off = advertisements only, which is all beacons need |
 | `max_gatt_sess` | 3 | concurrent GATT sessions; at most `CONFIG_ESPOS_BLE_GATTC_MAX_CONN`, see below |
 
+The ring and the POST batch each reserve a fixed-size record per advertisement.
+With a 62-byte legacy payload this is 76 bytes, including the six address
+bytes, RSSI, length, a millisecond timestamp and alignment. The gateway
+formats the MAC and reads the local name from the payload when writing the
+POST. The default 500 slots need 38,000 contiguous bytes. On a board without
+PSRAM the gateway limits the ring to about a quarter of the largest free
+block at startup, with a floor of ten slots.
+
 The gateway counts the JSON bytes for Content-Length, then writes the same
 snapshot in pieces of up to 256 bytes. This keeps the batch on the heap and
 the temporary JSON buffer on the gateway task's stack, independent of how
