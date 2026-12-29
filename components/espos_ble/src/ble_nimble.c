@@ -45,6 +45,12 @@ static StaticSemaphore_t scan_mx_buf;
 static bool scan_wanted;                    /* under scan_mx */
 static struct ble_gap_disc_params scan_params; /* under scan_mx */
 static atomic_bool scanning, active_scan;
+/* scan_wanted for the host task: a stop during a connect reaches the radio
+ * only when the connect ends, and the gateway must hear nothing after it. */
+static atomic_bool forwarding;
+/* Bumped when the controller drops the scan on its own (host reset, end of
+ * discovery), so a start racing it does not mark the scan running. */
+static atomic_uint scan_gen;
 static struct ble_gap_event_listener listener;
 
 /* Bluedroid hands over a scannable advertisement and its scan response as
@@ -66,6 +72,7 @@ static void reverse_address(uint8_t out[6], const uint8_t in[6])
 
 static void emit(const espos_ble_adv_t *adv)
 {
+    if (!atomic_load(&forwarding)) return;
     atomic_fetch_add(&hits, 1);
     if (callbacks.on_advertisement) callbacks.on_advertisement(adv, callbacks.arg);
 }
@@ -143,6 +150,7 @@ static int disc_event(struct ble_gap_event *event, void *arg)
     (void)arg;
     /* Reports arrive through the listener; only the end matters here. */
     if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) {
+        atomic_fetch_add(&scan_gen, 1);
         atomic_store(&scanning, false);
         flush_held();
     }
@@ -157,17 +165,24 @@ static esp_err_t reconcile(bool restart)
     if (!atomic_load(&synced) || ble_gap_conn_active()) return ESP_OK;
     if (atomic_load(&scanning) && (!scan_wanted || restart)) {
         /* Sends the disable even when the host lost track of the discovery. */
-        ble_gap_disc_cancel();
+        int rc = ble_gap_disc_cancel();
+        if (rc != 0 && rc != BLE_HS_EALREADY) {
+            ESP_LOGE(TAG, "scan stop failed: %d", rc);
+            return ESP_FAIL;
+        }
         atomic_store(&scanning, false);
     }
     if (!scan_wanted || atomic_load(&scanning)) return ESP_OK;
     atomic_store(&active_scan, !scan_params.passive);
+    unsigned gen = atomic_load(&scan_gen);
     int rc = ble_gap_disc(own_type, BLE_HS_FOREVER, &scan_params, disc_event, NULL);
     if (rc != 0) {
         ESP_LOGE(TAG, "scan start failed: %d", rc);
         return ESP_FAIL;
     }
-    atomic_store(&scanning, true);
+    /* A reset since then took the scan with it; on_sync, waiting for
+     * scan_mx, starts it again. */
+    if (atomic_load(&scan_gen) == gen) atomic_store(&scanning, true);
     return ESP_OK;
 }
 
@@ -196,6 +211,7 @@ static int on_gap_event(struct ble_gap_event *event, void *arg)
 static void on_reset(int reason)
 {
     ESP_LOGW(TAG, "host reset: %d", reason);
+    atomic_fetch_add(&scan_gen, 1);
     atomic_store(&synced, false);
     atomic_store(&scanning, false);
 }
@@ -276,6 +292,7 @@ esp_err_t espos_ble_backend_deinit(void)
     atomic_store(&scanning, false);
     xSemaphoreTake(scan_mx, portMAX_DELAY);
     scan_wanted = false;
+    atomic_store(&forwarding, false);
     xSemaphoreGive(scan_mx);
     holding = false;
     ble_npl_callout_deinit(&held_timer);
@@ -301,6 +318,7 @@ esp_err_t espos_ble_scan_start(bool active, bool coded, uint16_t interval_ms, ui
     if (window > interval) window = interval;
     xSemaphoreTake(scan_mx, portMAX_DELAY);
     scan_wanted = true;
+    atomic_store(&forwarding, true);
     scan_params = (struct ble_gap_disc_params) {
         .passive = !active,
         .itvl = interval,
@@ -317,6 +335,7 @@ esp_err_t espos_ble_scan_stop(void)
     if (!scan_mx) return ESP_OK;
     xSemaphoreTake(scan_mx, portMAX_DELAY);
     scan_wanted = false;
+    atomic_store(&forwarding, false);
     esp_err_t err = reconcile(false);
     xSemaphoreGive(scan_mx);
     return err;
