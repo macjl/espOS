@@ -39,16 +39,37 @@ void espos_ble_hex_encode_lower(const uint8_t *data, size_t len, char *out)
     hex_encode(data, len, out, kHexLower);
 }
 
-/* A bounded writer that keeps counting past the end, so one routine both
- * sizes and fills the buffer (snprintf's contract). */
+void espos_ble_format_mac(const uint8_t address[6], char out[ESPOS_BLE_ADDR_LEN])
+{
+    snprintf(out, ESPOS_BLE_ADDR_LEN, "%02X:%02X:%02X:%02X:%02X:%02X",
+             address[0], address[1], address[2], address[3], address[4], address[5]);
+}
+
+/* Counting, a bounded string and a stream all use the same encoder. */
 typedef struct {
     char *out;
     size_t cap, len;
+    esp_err_t (*write)(void *, const char *, size_t);
+    void *ctx;
+    size_t used;
+    esp_err_t err;
 } body_writer_t;
+
+static void bw_flush(body_writer_t *w)
+{
+    if (w->used && w->err == ESP_OK) {
+        w->err = w->write(w->ctx, w->out, w->used);
+        w->used = 0;
+    }
+}
 
 static void bw_char(body_writer_t *w, char c)
 {
-    if (w->len + 1 < w->cap) {
+    if (w->write) {
+        if (w->err != ESP_OK) return;
+        w->out[w->used++] = c;
+        if (w->used == w->cap) bw_flush(w);
+    } else if (w->len + 1 < w->cap) {
         w->out[w->len] = c;
     }
     w->len++;
@@ -96,48 +117,103 @@ static void bw_long(body_writer_t *w, long v)
     bw_raw(w, num);
 }
 
-size_t espos_ble_adv_body(char *out, size_t cap, const char *gateway_mac, const char *hostname, uint32_t uptime_s,
-                          uint32_t free_heap, const espos_ble_adv_t *ads, size_t n)
+/* Resolve the name from the queued payload the way the callback did with
+ * esp_ble_resolve_adv_data_by_type(): the first complete local name (AD type
+ * 0x09) unless it is empty, else the first shortened one (0x08). Later fields
+ * of a type already seen are ignored, even when the first one was empty.
+ * Legacy reports can end in padding or an incomplete AD structure. */
+static void copy_name(char name[ESPOS_BLE_NAME_MAX], const uint8_t *src, size_t n)
 {
-    body_writer_t w = { .out = out, .cap = out ? cap : 0 };
-    bw_raw(&w, "{\"gateway_id\":");
-    bw_string(&w, gateway_mac);
-    bw_raw(&w, ",\"mac\":");
-    bw_string(&w, gateway_mac);
-    if (hostname && hostname[0]) {
-        bw_raw(&w, ",\"hostname\":");
-        bw_string(&w, hostname);
+    if (n >= ESPOS_BLE_NAME_MAX) n = ESPOS_BLE_NAME_MAX - 1;
+    memcpy(name, src, n);
+    name[n] = '\0';
+}
+
+static void adv_name(const espos_ble_adv_t *adv, char name[ESPOS_BLE_NAME_MAX])
+{
+    bool complete_seen = false, short_seen = false;
+    size_t short_pos = 0, short_len = 0;
+    name[0] = '\0';
+    for (size_t pos = 0; pos < adv->adv_data_len;) {
+        size_t len = adv->adv_data[pos++];
+        if (!len || len > adv->adv_data_len - pos) break;
+        uint8_t type = adv->adv_data[pos];
+        if (type == 0x09 && !complete_seen) {
+            complete_seen = true;
+            if (len > 1) {
+                copy_name(name, &adv->adv_data[pos + 1], len - 1);
+                return;
+            }
+        } else if (type == 0x08 && !short_seen) {
+            short_seen = true;
+            short_pos = pos + 1;
+            short_len = len - 1;
+        }
+        pos += len;
     }
-    bw_raw(&w, ",\"uptime\":");
-    bw_long(&w, (long)uptime_s);
-    bw_raw(&w, ",\"free_heap\":");
-    bw_long(&w, (long)free_heap);
-    bw_raw(&w, ",\"devices\":[");
-    for (size_t i = 0; i < n; i++) {
-        const espos_ble_adv_t *a = &ads[i];
-        bw_raw(&w, i ? ",{\"mac\":" : "{\"mac\":");
-        bw_string(&w, a->address);
-        bw_raw(&w, ",\"rssi\":");
-        bw_long(&w, a->rssi);
-        if (a->name[0]) {
-            bw_raw(&w, ",\"name\":");
-            bw_string(&w, a->name);
+    if (short_len) copy_name(name, &adv->adv_data[short_pos], short_len);
+}
+
+static void write_body(body_writer_t *w, const espos_ble_adv_batch_t *batch)
+{
+    bw_raw(w, "{\"gateway_id\":");
+    bw_string(w, batch->gateway_mac);
+    bw_raw(w, ",\"mac\":");
+    bw_string(w, batch->gateway_mac);
+    if (batch->hostname && batch->hostname[0]) {
+        bw_raw(w, ",\"hostname\":");
+        bw_string(w, batch->hostname);
+    }
+    bw_raw(w, ",\"uptime\":");
+    bw_long(w, (long)batch->uptime_s);
+    bw_raw(w, ",\"free_heap\":");
+    bw_long(w, (long)batch->free_heap);
+    bw_raw(w, ",\"devices\":[");
+    for (size_t i = 0; i < batch->n && w->err == ESP_OK; i++) {
+        const espos_ble_adv_t *a = &batch->ads[i];
+        bw_raw(w, i ? ",{\"mac\":" : "{\"mac\":");
+        char address[ESPOS_BLE_ADDR_LEN];
+        espos_ble_format_mac(a->address, address);
+        bw_string(w, address);
+        bw_raw(w, ",\"rssi\":");
+        bw_long(w, a->rssi);
+        char name[ESPOS_BLE_NAME_MAX];
+        adv_name(a, name);
+        if (name[0]) {
+            bw_raw(w, ",\"name\":");
+            bw_string(w, name);
         }
         if (a->adv_data_len) {
-            bw_raw(&w, ",\"adv_data\":\"");
+            bw_raw(w, ",\"adv_data\":\"");
             for (size_t k = 0; k < a->adv_data_len; k++) {
-                bw_char(&w, kHexUpper[a->adv_data[k] >> 4]);
-                bw_char(&w, kHexUpper[a->adv_data[k] & 0x0f]);
+                bw_char(w, kHexUpper[a->adv_data[k] >> 4]);
+                bw_char(w, kHexUpper[a->adv_data[k] & 0x0f]);
             }
-            bw_char(&w, '"');
+            bw_char(w, '"');
         }
-        bw_char(&w, '}');
+        bw_char(w, '}');
     }
-    bw_raw(&w, "]}");
+    bw_raw(w, "]}");
+}
+
+size_t espos_ble_adv_body(char *out, size_t cap, const espos_ble_adv_batch_t *batch)
+{
+    body_writer_t w = { .out = out, .cap = out ? cap : 0 };
+    write_body(&w, batch);
     if (w.cap) {
         w.out[w.len < w.cap ? w.len : w.cap - 1] = '\0';
     }
     return w.len;
+}
+
+esp_err_t espos_ble_adv_stream(void *arg, esp_err_t (*write)(void *, const char *, size_t), void *ctx)
+{
+    if (!arg || !write) return ESP_ERR_INVALID_ARG;
+    char chunk[256];
+    body_writer_t w = { .out = chunk, .cap = sizeof(chunk), .write = write, .ctx = ctx };
+    write_body(&w, arg);
+    bw_flush(&w);
+    return w.err;
 }
 
 static int hex_val(char c)

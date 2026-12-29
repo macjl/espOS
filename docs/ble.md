@@ -59,7 +59,7 @@ Wire-format details that are contract, not taste (see signalk-server's
 
 ### Authentication and TLS
 
-The POSTs go through `espos_sk_http_post()` and the control socket's URI
+The POSTs go through `espos_sk_http_post_stream()` and the control socket's URI
 comes from `espos_sk_ws_url()` ([signalk.md](signalk.md), "HTTP requests to
 the server"), so the gateway has no HTTP code of its own and follows the
 selected server exactly: the token is a per-call snapshot of what `espos_sk`
@@ -142,6 +142,21 @@ save. Note NVS caps key names at 15 characters, which is why they read
 | `max_pend_ads` | 500 | ring buffer depth; oldest dropped when full |
 | `control_ws` | `true` | off = advertisements only, which is all beacons need |
 | `max_gatt_sess` | 3 | concurrent GATT sessions; at most `CONFIG_ESPOS_BLE_GATTC_MAX_CONN`, see below |
+
+The ring and the POST batch each reserve a fixed-size record per advertisement.
+With a 62-byte legacy payload this is 76 bytes, including the six address
+bytes, RSSI, length, a millisecond timestamp and alignment. The gateway
+formats the MAC and reads the local name from the payload when writing the
+POST. With that 62-byte limit the default 500 slots need 38,000 contiguous
+bytes. A BLE 5 build with PSRAM defaults `CONFIG_ESPOS_BLE_ADV_DATA_MAX` to 251,
+which makes a record 264 bytes and the same 500 slots 132,000 bytes. On a board
+without PSRAM the gateway limits the ring to about a quarter of the largest free
+block at startup, with a floor of ten slots.
+
+The gateway counts the JSON bytes for Content-Length, then writes the same
+snapshot in pieces of up to 256 bytes. This keeps the batch on the heap and
+the temporary JSON buffer on the gateway task's stack, independent of how
+many advertisements the POST contains.
 
 Three sessions is espOS's default, not a limit of the Bluetooth stack.
 `CONFIG_ESPOS_BLE_GATTC_MAX_CONN` (default 3, range 1–7) sizes the session

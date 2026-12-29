@@ -234,28 +234,12 @@ static uint32_t free_heap_bytes(void)
 /* HTTP POST of pending advertisements                                */
 /* ---------------------------------------------------------------- */
 
-/* One allocation of the exact size, measured first. This runs about once a
- * second, and the cJSON tree it replaces peaked at several times the body:
- * about 9 KiB in 120 allocations for 10 advertisements, 34 KiB for a full
- * default batch of 40, against 1.3 and 5 KiB now (see espos_ble_adv_body()). */
-static char *build_adv_body(const espos_ble_adv_t *ads, size_t n)
-{
-    const char *mac = espos_ble_mac();
-    uint32_t uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
-    uint32_t heap = free_heap_bytes();
-    size_t len = espos_ble_adv_body(NULL, 0, mac, g.hostname, uptime_s, heap, ads, n);
-    char *out = malloc(len + 1);
-    if (!out) return NULL;
-    espos_ble_adv_body(out, len + 1, mac, g.hostname, uptime_s, heap, ads, n);
-    return out;
-}
-
 /* Scratch for one POST and for the control socket's upgrade headers. Not on
  * the stack: the batch alone is POST_BATCH_MAX * sizeof(espos_ble_adv_t)
- * (~5 KB, ~13 KB with BLE 5 payloads), which overflows the gateway task's stack the first time a POST
- * actually runs - and that only happens once a token exists, so it hides
- * until the device is fully provisioned. Not static either: .bss is internal
- * RAM, and on a PSRAM board these ~7 KB belong in PSRAM; espos_ble_start()
+ * (about 3 KiB for 40 legacy records, 10 KiB with 251-byte BLE 5 payloads).
+ * A POST only runs once a Signal K server is known, so a stack overflow here
+ * would hide until one is found. Not static either: .bss is internal
+ * RAM, and on a PSRAM board this scratch belongs in PSRAM; espos_ble_start()
  * allocates them once, PSRAM first. Only the gateway task touches them, and
  * never with the cache off. esp_websocket_client_init() copies the headers. */
 static struct {
@@ -265,8 +249,8 @@ static struct {
 } *s_scratch;
 
 /* Forwards up to one batch. Returns false when there was something to send
- * and it did not go out: no server, no memory for the body, or the server
- * failed the POST. espos_ble_post_done() then holds off for the interval. */
+ * and it did not go out: no server, a transport error, or a failed POST.
+ * espos_ble_post_done() then holds off for the interval. */
 static bool post_pending(void)
 {
     /* Checked here, not left to the helper: a drained batch with nowhere to
@@ -282,8 +266,19 @@ static bool post_pending(void)
     }
     if (!n) return true;
 
-    char *body = build_adv_body(batch, n);
-    if (!body) return false;
+    espos_ble_adv_batch_t snapshot = {
+        .gateway_mac = espos_ble_mac(),
+        .hostname = g.hostname,
+        .uptime_s = (uint32_t)(esp_timer_get_time() / 1000000),
+        .free_heap = free_heap_bytes(),
+        .ads = batch,
+        .n = n,
+    };
+    const espos_sk_http_stream_t stream = {
+        .length = espos_ble_adv_body(NULL, 0, &snapshot),
+        .emit = espos_ble_adv_stream,
+        .arg = &snapshot,
+    };
 
     /* espos_sk owns the client: scheme from the server's tls flag, the token
      * as a Bearer header (no header at all when it is empty - correct when
@@ -292,8 +287,7 @@ static bool post_pending(void)
      * request of our own. The reply body is a status line at most. */
     espos_sk_http_opts_t opts = { .timeout_ms = 3000, .max_body = 512 };
     espos_sk_http_resp_t r;
-    esp_err_t err = espos_sk_http_post(ADV_PATH, body, &opts, &r);
-    free(body);
+    esp_err_t err = espos_sk_http_post_stream(ADV_PATH, &stream, &opts, &r);
 
     bool ok = err == ESP_OK && r.status == 200;
     if (ok) {
@@ -1316,13 +1310,10 @@ esp_err_t espos_ble_start(void)
     /* Do not ask for more than the heap can give, and leave the rest of the
      * gateway room to start.
      *
-     * The ring is one contiguous block, and espos_ble_adv_t is 128 B once
-     * padded, so the default 500 entries is 62.5 KB. On an ESP32-C5 -- single
-     * core, ~166 KiB of internal RAM, running WiFi in STA+softAP with an HTTP
-     * server -- the free heap at this point is 25-27 KB, so the allocation
-     * could never succeed and BLE never started at all. The ESP_ERR_NO_MEM it
-     * returned was indistinguishable from the radio itself being short, which
-     * is what made it look like a Bluedroid problem (espOS #124).
+     * The ring is one contiguous block. With 62-byte legacy payloads a
+     * record is 76 B, so the default 500 entries need 38,000 B. On an
+     * ESP32-C5 there were only 25-27 KB free at this point; trying to
+     * allocate the whole ring kept BLE from starting.
      *
      * A quarter of the largest free block is the budget: enough that the ring
      * is useful, little enough that the controller, its tasks and the scan
@@ -1348,7 +1339,7 @@ esp_err_t espos_ble_start(void)
     }
     /* A quarter of the block when the ring competes with the radio and every
      * task stack for internal RAM. In external RAM it competes with nothing --
-     * 8 MB against a 62 KB default -- so the clamp is only a backstop there and
+     * 8 MB against a 132 KB ring with 251-byte payloads -- so the clamp is only a backstop there and
      * a quarter would refuse the configured size for no reason. */
     size_t budget = ring_external ? largest : largest / 4;
     int32_t affordable = (int32_t)(budget / sizeof(espos_ble_adv_t));
