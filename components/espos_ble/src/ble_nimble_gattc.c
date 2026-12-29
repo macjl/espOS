@@ -10,10 +10,12 @@
 
 #include "ble_proto.h"
 #include "ble_types.h"
+#include "esp_log.h"
 #include "host/ble_hs.h"
 #include "host/ble_hs_mbuf.h"
 
 #define MAX_CHARS 16
+static const char *TAG = "espos_ble_nimble";
 _Static_assert(CONFIG_ESPOS_BLE_GATTC_MAX_CONN <= CONFIG_BT_NIMBLE_MAX_CONNECTIONS, "NimBLE connection limit");
 _Static_assert(CONFIG_ESPOS_BLE_GATTC_MAX_CONN <= CONFIG_BTDM_CTRL_BLE_MAX_CONN, "controller connection limit");
 
@@ -315,6 +317,18 @@ uint32_t espos_ble_gatt_active_count(void)
     return count;
 }
 
+/* A refused subscription ends the session with an error, so the server
+ * knows and can open it again, instead of a session that stays silent. */
+static int cccd_done(uint16_t conn, const struct ble_gatt_error *err, struct ble_gatt_attr *attr, void *arg)
+{
+    (void)attr;
+    slot_t *s = arg;
+    if (err->status == 0 || conn != s->conn || !atomic_load(&s->used)) return 0;
+    ESP_LOGW(TAG, "CCCD write failed: %d", err->status);
+    fail(s, "subscribe failed");
+    return 0;
+}
+
 esp_err_t espos_ble_gatt_subscribe(int id, const char *uuid)
 {
     slot_t *s = lookup(id);
@@ -322,7 +336,7 @@ esp_err_t espos_ble_gatt_subscribe(int id, const char *uuid)
     characteristic_t *ch = by_uuid(s, uuid);
     if (!ch || !ch->cccd) return ESP_ERR_NOT_FOUND;
     const uint8_t enable[] = { 1, 0 };
-    return ble_gattc_write_flat(s->conn, ch->cccd, enable, sizeof(enable), NULL, NULL) == 0 ? ESP_OK : ESP_FAIL;
+    return ble_gattc_write_flat(s->conn, ch->cccd, enable, sizeof(enable), cccd_done, s) == 0 ? ESP_OK : ESP_FAIL;
 }
 
 static int read_done(uint16_t conn, const struct ble_gatt_error *err, struct ble_gatt_attr *attr, void *arg)
