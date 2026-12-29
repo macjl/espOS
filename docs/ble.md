@@ -147,8 +147,10 @@ The ring and the POST batch each reserve a fixed-size record per advertisement.
 With a 62-byte legacy payload this is 76 bytes, including the six address
 bytes, RSSI, length, a millisecond timestamp and alignment. The gateway
 formats the MAC and reads the local name from the payload when writing the
-POST. The default 500 slots need 38,000 contiguous bytes. On a board without
-PSRAM the gateway limits the ring to about a quarter of the largest free
+POST. With that 62-byte limit the default 500 slots need 38,000 contiguous
+bytes. A BLE 5 build with PSRAM defaults `CONFIG_ESPOS_BLE_ADV_DATA_MAX` to 251,
+which makes a record 264 bytes and the same 500 slots 132,000 bytes. On a board
+without PSRAM the gateway limits the ring to about a quarter of the largest free
 block at startup, with a floor of ten slots.
 
 The gateway counts the JSON bytes for Content-Length, then writes the same

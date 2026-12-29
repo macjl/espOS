@@ -1312,8 +1312,8 @@ esp_err_t espos_ble_start(void)
      * gateway room to start.
      *
      * The ring is one contiguous block. With 62-byte legacy payloads a
-     * record is 76 B, so the default 500 entries need 38,000 B. On the C5
-     * in espOS #124 there were only 25-27 KB free at this point; trying to
+     * record is 76 B, so the default 500 entries need 38,000 B. On an
+     * ESP32-C5 there were only 25-27 KB free at this point; trying to
      * allocate the whole ring kept BLE from starting.
      *
      * A quarter of the largest free block is the budget: enough that the ring
