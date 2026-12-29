@@ -49,9 +49,13 @@ static struct ble_gap_event_listener listener;
 
 /* Bluedroid hands over a scannable advertisement and its scan response as
  * one record; NimBLE reports them apart. The last scannable advertisement
- * waits here for its response. Host task only. */
+ * waits here for its response, which follows within a millisecond when it
+ * comes at all; held_timer forwards it alone otherwise. Host task only: the
+ * timer runs on the host's event queue. */
+#define HELD_MAX_MS 100
 static espos_ble_adv_t held;
 static bool holding;
+static struct ble_npl_callout held_timer;
 
 void espos_ble_nimble_gatt_init(const espos_ble_callbacks_t *cb);
 
@@ -70,7 +74,14 @@ static void flush_held(void)
 {
     if (!holding) return;
     holding = false;
+    ble_npl_callout_stop(&held_timer);
     emit(&held);
+}
+
+static void held_expired(struct ble_npl_event *ev)
+{
+    (void)ev;
+    flush_held();
 }
 
 static int scan_event(struct ble_gap_event *event, void *arg)
@@ -112,6 +123,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
     if (active && scannable) {
         held = adv;
         holding = true;
+        ble_npl_callout_reset(&held_timer, ble_npl_time_ms_to_ticks32(HELD_MAX_MS));
         return 0;
     }
     emit(&adv);
@@ -130,7 +142,10 @@ static int disc_event(struct ble_gap_event *event, void *arg)
 {
     (void)arg;
     /* Reports arrive through the listener; only the end matters here. */
-    if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) atomic_store(&scanning, false);
+    if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) {
+        atomic_store(&scanning, false);
+        flush_held();
+    }
     return 0;
 }
 
@@ -234,6 +249,8 @@ esp_err_t espos_ble_backend_init(const espos_ble_callbacks_t *cb)
         nimble_port_deinit();
         return ESP_FAIL;
     }
+    holding = false;
+    ble_npl_callout_init(&held_timer, nimble_port_get_dflt_eventq(), held_expired, NULL);
     nimble_port_freertos_init(host_task);
     atomic_store(&initialised, true);
     /* Waited for so the MAC is known when the gateway first reports, but a
@@ -261,6 +278,7 @@ esp_err_t espos_ble_backend_deinit(void)
     scan_wanted = false;
     xSemaphoreGive(scan_mx);
     holding = false;
+    ble_npl_callout_deinit(&held_timer);
     return nimble_port_deinit();
 }
 
