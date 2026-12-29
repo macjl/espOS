@@ -39,6 +39,12 @@ void espos_ble_hex_encode_lower(const uint8_t *data, size_t len, char *out)
     hex_encode(data, len, out, kHexLower);
 }
 
+void espos_ble_format_mac(const uint8_t address[6], char out[ESPOS_BLE_ADDR_LEN])
+{
+    snprintf(out, ESPOS_BLE_ADDR_LEN, "%02X:%02X:%02X:%02X:%02X:%02X",
+             address[0], address[1], address[2], address[3], address[4], address[5]);
+}
+
 /* Counting, a bounded string and a stream all use the same encoder. */
 typedef struct {
     char *out;
@@ -111,6 +117,43 @@ static void bw_long(body_writer_t *w, long v)
     bw_raw(w, num);
 }
 
+/* Resolve the name from the queued payload the way the callback did with
+ * esp_ble_resolve_adv_data_by_type(): the first complete local name (AD type
+ * 0x09) unless it is empty, else the first shortened one (0x08). Later fields
+ * of a type already seen are ignored, even when the first one was empty.
+ * Legacy reports can end in padding or an incomplete AD structure. */
+static void copy_name(char name[ESPOS_BLE_NAME_MAX], const uint8_t *src, size_t n)
+{
+    if (n >= ESPOS_BLE_NAME_MAX) n = ESPOS_BLE_NAME_MAX - 1;
+    memcpy(name, src, n);
+    name[n] = '\0';
+}
+
+static void adv_name(const espos_ble_adv_t *adv, char name[ESPOS_BLE_NAME_MAX])
+{
+    bool complete_seen = false, short_seen = false;
+    size_t short_pos = 0, short_len = 0;
+    name[0] = '\0';
+    for (size_t pos = 0; pos < adv->adv_data_len;) {
+        size_t len = adv->adv_data[pos++];
+        if (!len || len > adv->adv_data_len - pos) break;
+        uint8_t type = adv->adv_data[pos];
+        if (type == 0x09 && !complete_seen) {
+            complete_seen = true;
+            if (len > 1) {
+                copy_name(name, &adv->adv_data[pos + 1], len - 1);
+                return;
+            }
+        } else if (type == 0x08 && !short_seen) {
+            short_seen = true;
+            short_pos = pos + 1;
+            short_len = len - 1;
+        }
+        pos += len;
+    }
+    if (short_len) copy_name(name, &adv->adv_data[short_pos], short_len);
+}
+
 static void write_body(body_writer_t *w, const espos_ble_adv_batch_t *batch)
 {
     bw_raw(w, "{\"gateway_id\":");
@@ -129,12 +172,16 @@ static void write_body(body_writer_t *w, const espos_ble_adv_batch_t *batch)
     for (size_t i = 0; i < batch->n && w->err == ESP_OK; i++) {
         const espos_ble_adv_t *a = &batch->ads[i];
         bw_raw(w, i ? ",{\"mac\":" : "{\"mac\":");
-        bw_string(w, a->address);
+        char address[ESPOS_BLE_ADDR_LEN];
+        espos_ble_format_mac(a->address, address);
+        bw_string(w, address);
         bw_raw(w, ",\"rssi\":");
         bw_long(w, a->rssi);
-        if (a->name[0]) {
+        char name[ESPOS_BLE_NAME_MAX];
+        adv_name(a, name);
+        if (name[0]) {
             bw_raw(w, ",\"name\":");
-            bw_string(w, a->name);
+            bw_string(w, name);
         }
         if (a->adv_data_len) {
             bw_raw(w, ",\"adv_data\":\"");
