@@ -190,10 +190,11 @@ parameters), but it cannot share a firmware with `espos_ble` in any case: see
 the central and observer roles, the GATT client and connections while scanning,
 then enable `CONFIG_ESPOS_BLE_NIMBLE`. Set both `CONFIG_BT_NIMBLE_MAX_CONNECTIONS`
 and `CONFIG_BTDM_CTRL_BLE_MAX_CONN` to at least `CONFIG_ESPOS_BLE_GATTC_MAX_CONN`.
-Bluedroid remains the default. This backend reports legacy advertisements and
-scan responses separately. Passive scanning and HTTP forwarding have been
-tested on an ESP32-WROOM. Active scanning and live GATT sessions still need
-validation.
+Bluedroid remains the default. As with Bluedroid, an active scan forwards a
+scannable advertisement and its scan response as one record, and GATT sessions
+opened at the same time connect one after another. Passive scanning and HTTP
+forwarding are tested on an ESP32-WROOM; active scanning and GATT sessions are
+not yet tested against real peripherals.
 
 **BLE 5 extended scanning where the build has BLE 5.0.** Bluedroid builds
 either the BLE 4.2 legacy scanner or the BLE 5.0 extended one, never both
