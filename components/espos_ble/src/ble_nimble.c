@@ -5,7 +5,6 @@
 #ifdef CONFIG_ESPOS_BLE_NIMBLE
 
 #include <stdatomic.h>
-#include <stdio.h>
 #include <string.h>
 
 #include "ble_proto.h"
@@ -40,25 +39,15 @@ static int scan_event(struct ble_gap_event *event, void *arg)
     const struct ble_gap_disc_desc *report = &event->disc;
     if (report->length_data > ESPOS_BLE_ADV_DATA_MAX) return 0;
     espos_ble_adv_t adv = {
+        .received_ms = (uint32_t)(esp_timer_get_time() / 1000),
         .rssi = report->rssi,
         .adv_data_len = report->length_data,
-        .received_us = esp_timer_get_time(),
     };
-    uint8_t address[6];
-    reverse_address(address, report->addr.val);
-    snprintf(adv.address, sizeof(adv.address), "%02X:%02X:%02X:%02X:%02X:%02X",
-             address[0], address[1], address[2], address[3], address[4], address[5]);
+    reverse_address(adv.address, report->addr.val);
     portENTER_CRITICAL(&peers_lock);
-    espos_ble_addr_types_note(&peers, address, report->addr.type);
+    espos_ble_addr_types_note(&peers, adv.address, report->addr.type);
     portEXIT_CRITICAL(&peers_lock);
     memcpy(adv.adv_data, report->data, adv.adv_data_len);
-    struct ble_hs_adv_fields fields;
-    if (ble_hs_adv_parse_fields(&fields, report->data, report->length_data) == 0 && fields.name) {
-        size_t len = fields.name_len;
-        if (len >= sizeof(adv.name)) len = sizeof(adv.name) - 1;
-        memcpy(adv.name, fields.name, len);
-        adv.name[len] = '\0';
-    }
     atomic_fetch_add(&hits, 1);
     if (callbacks.on_advertisement) callbacks.on_advertisement(&adv, callbacks.arg);
     return 0;
@@ -83,8 +72,7 @@ static void on_sync(void)
     uint8_t raw[6], address[6];
     if (ble_hs_id_infer_auto(0, &own_type) || ble_hs_id_copy_addr(own_type, raw, NULL)) return;
     reverse_address(address, raw);
-    snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X",
-             address[0], address[1], address[2], address[3], address[4], address[5]);
+    espos_ble_format_mac(address, mac);
     espos_ble_nimble_gatt_init(&callbacks, own_type);
     atomic_store(&synced, true);
 }
