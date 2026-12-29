@@ -22,10 +22,14 @@ typedef struct {
     uint16_t value, cccd;
 } characteristic_t;
 
+/* closing: the gateway let the session go; nothing is reported for it any
+ * more, and a link that comes up anyway is dropped. pending: waits for
+ * another slot's connect, as NimBLE runs one at a time. */
 typedef struct {
-    atomic_bool used, ready;
+    atomic_bool used, ready, closing, pending;
     atomic_uint conn;
-    bool filtered;
+    ble_addr_t peer;
+    bool filtered, truncated;
     uint8_t filter[16];
     uint16_t start, end;
     characteristic_t chars[MAX_CHARS];
@@ -94,7 +98,9 @@ static void deliver(slot_t *s, uint16_t handle, struct os_mbuf *om, bool notific
 static void fail(slot_t *s, const char *why)
 {
     atomic_store(&s->ready, false);
-    if (callbacks.on_gatt_error) callbacks.on_gatt_error(index_of(s), why, callbacks.arg);
+    if (!atomic_load(&s->closing) && callbacks.on_gatt_error) {
+        callbacks.on_gatt_error(index_of(s), why, callbacks.arg);
+    }
     if (s->conn == BLE_HS_CONN_HANDLE_NONE) {
         atomic_store(&s->used, false);
     } else {
@@ -121,6 +127,7 @@ static int descriptors(uint16_t conn, const struct ble_gatt_error *err, uint16_t
             }
         }
     } else if (err->status == BLE_HS_EDONE) {
+        if (atomic_load(&s->closing)) return 0;
         atomic_store(&s->ready, true);
         if (callbacks.on_gatt_connected) callbacks.on_gatt_connected(index_of(s), callbacks.arg);
     } else {
@@ -135,13 +142,17 @@ static int characteristics(uint16_t conn, const struct ble_gatt_error *err,
     slot_t *s = arg;
     if (conn != s->conn) return 0;
     if (err->status == 0) {
-        if (s->count < MAX_CHARS) {
-            characteristic_t *ch = &s->chars[s->count];
-            if (decode_uuid(&chr->uuid.u, ch->uuid)) {
-                ch->value = chr->val_handle;
-                ch->cccd = 0;
-                s->count++;
-            }
+        if (s->truncated) return 0;
+        characteristic_t *ch = &s->chars[s->count];
+        if (s->count < MAX_CHARS && decode_uuid(&chr->uuid.u, ch->uuid)) {
+            ch->value = chr->val_handle;
+            ch->cccd = 0;
+            s->count++;
+        } else {
+            /* Descriptors are matched to the stored characteristic before
+             * them, so a CCCD past this one would land on the wrong one. */
+            s->truncated = true;
+            s->end = chr->def_handle - 1;
         }
     } else if (err->status != BLE_HS_EDONE || !s->count) {
         fail(s, "characteristic discovery failed");
@@ -180,6 +191,25 @@ static int mtu_done(uint16_t conn, const struct ble_gatt_error *err, uint16_t mt
     return 0;
 }
 
+static int connection_event(struct ble_gap_event *event, void *arg);
+
+/* Starts the next waiting connect. Runs on the host task once a connect has
+ * finished, which is when NimBLE takes the next one. */
+static void start_pending(void)
+{
+    for (size_t i = 0; i < CONFIG_ESPOS_BLE_GATTC_MAX_CONN; i++) {
+        slot_t *s = &slots[i];
+        if (!atomic_exchange(&s->pending, false)) continue;
+        int rc = ble_gap_connect(own_type, &s->peer, 30000, NULL, connection_event, s);
+        if (rc == 0) return;
+        if (rc == BLE_HS_EALREADY) {
+            atomic_store(&s->pending, true);
+            return;
+        }
+        fail(s, "connect failed");
+    }
+}
+
 static int connection_event(struct ble_gap_event *event, void *arg)
 {
     slot_t *s = arg;
@@ -187,15 +217,20 @@ static int connection_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status) {
             fail(s, "connect failed");
-            break;
+        } else {
+            s->conn = event->connect.conn_handle;
+            if (atomic_load(&s->closing)) {
+                ble_gap_terminate(s->conn, BLE_ERR_REM_USER_CONN_TERM);
+            } else if (ble_gattc_exchange_mtu(s->conn, mtu_done, s)) {
+                mtu_done(s->conn, NULL, 0, s);
+            }
         }
-        s->conn = event->connect.conn_handle;
-        if (ble_gattc_exchange_mtu(s->conn, mtu_done, s)) mtu_done(s->conn, NULL, 0, s);
+        start_pending();
         break;
     case BLE_GAP_EVENT_DISCONNECT:
         atomic_store(&s->ready, false);
         s->conn = BLE_HS_CONN_HANDLE_NONE;
-        if (callbacks.on_gatt_disconnected) {
+        if (!atomic_load(&s->closing) && callbacks.on_gatt_disconnected) {
             int reason = event->disconnect.reason;
             if (reason >= BLE_HS_ERR_HCI_BASE && reason < BLE_HS_ERR_HCI_BASE + 256) reason -= BLE_HS_ERR_HCI_BASE;
             callbacks.on_gatt_disconnected(index_of(s), reason, callbacks.arg);
@@ -227,23 +262,48 @@ int espos_ble_gatt_connect(const char *mac, const char *service)
         if (atomic_exchange(&s->used, true)) continue;
         s->conn = BLE_HS_CONN_HANDLE_NONE;
         s->ready = false;
+        s->closing = false;
+        s->pending = false;
+        s->peer = peer;
         s->count = 0;
+        s->truncated = false;
         s->start = s->end = 0;
         s->filtered = service && service[0] && espos_ble_uuid_parse(service, s->filter, NULL);
-        if (ble_gap_connect(own_type, &peer, 30000, NULL, connection_event, s) == 0) return (int)i;
+        /* Bluedroid queues opens; NimBLE refuses a second one while the first
+         * runs. The slot then waits, and that connect's CONNECT event starts
+         * it. A connect that ended before the flag was set started nothing,
+         * so this tries again; a few rounds cover any interleaving. */
+        for (int tries = 0; tries < 3; tries++) {
+            int rc = ble_gap_connect(own_type, &peer, 30000, NULL, connection_event, s);
+            if (rc == 0) return (int)i;
+            if (rc != BLE_HS_EALREADY) break;
+            atomic_store(&s->pending, true);
+            if (ble_gap_conn_active()) return (int)i;
+            if (!atomic_exchange(&s->pending, false)) return (int)i; /* started meanwhile */
+        }
         atomic_store(&s->used, false);
         return -1;
     }
     return -1;
 }
 
+/* The gateway frees its session as soon as this returns, so the slot is
+ * marked closing and cleans up after itself, whatever state it is in. */
 esp_err_t espos_ble_gatt_disconnect(int id)
 {
     slot_t *s = lookup(id);
     if (!s) return ESP_ERR_INVALID_STATE;
-    int rc = s->conn == BLE_HS_CONN_HANDLE_NONE ? ble_gap_conn_cancel()
-                                                : ble_gap_terminate(s->conn, BLE_ERR_REM_USER_CONN_TERM);
-    return rc == 0 ? ESP_OK : ESP_FAIL;
+    atomic_store(&s->closing, true);
+    atomic_store(&s->ready, false);
+    if (atomic_exchange(&s->pending, false)) {
+        atomic_store(&s->used, false);
+        return ESP_OK;
+    }
+    uint16_t conn = (uint16_t)atomic_load(&s->conn);
+    /* No link yet: this slot's connect is the one running, or about to be. */
+    int rc = conn == BLE_HS_CONN_HANDLE_NONE ? ble_gap_conn_cancel()
+                                             : ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
+    return rc == 0 || rc == BLE_HS_EALREADY || rc == BLE_HS_ENOTCONN ? ESP_OK : ESP_FAIL;
 }
 
 uint32_t espos_ble_gatt_active_count(void)
