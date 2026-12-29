@@ -222,8 +222,10 @@ static int connection_event(struct ble_gap_event *event, void *arg)
                 mtu_done(s->conn, NULL, 0, s);
             }
         }
-        start_pending();
+        /* The scan first: a stop deferred by this connect would otherwise
+         * wait for the next one too. */
         espos_ble_nimble_connect_done();
+        start_pending();
         break;
     case BLE_GAP_EVENT_DISCONNECT:
         atomic_store(&s->ready, false);
