@@ -13,6 +13,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "host/ble_hs.h"
 #include "nimble/nimble_port.h"
@@ -31,11 +32,20 @@ static char mac[ESPOS_BLE_ADDR_LEN];
 static espos_ble_addr_types_t peers;
 static portMUX_TYPE peers_lock = portMUX_INITIALIZER_UNLOCKED;
 
-/* The scan the gateway asked for. Kept so a sync after a host reset, or one
- * that came after espos_ble_backend_init() gave up waiting, starts it. */
-static portMUX_TYPE scan_lock = portMUX_INITIALIZER_UNLOCKED;
-static bool scan_wanted;
-static struct ble_gap_disc_params scan_params;
+/* NimBLE keeps a discovery and a connect in one shared "master" state. With
+ * BT_NIMBLE_HOST_ALLOW_CONNECT_WITH_SCAN a connect overwrites a running
+ * discovery's state and the reset after it clears it, while the controller
+ * may scan on: the host then no longer knows a scan runs, routes no reports
+ * to the discovery callback, and a cancel during the connect would wipe the
+ * connect's state. So reports come through a GAP event listener, this file
+ * tracks whether the controller scans, and every change to the scan, and
+ * every connect, happens under scan_mx with no connect running. */
+static SemaphoreHandle_t scan_mx;
+static StaticSemaphore_t scan_mx_buf;
+static bool scan_wanted;                    /* under scan_mx */
+static struct ble_gap_disc_params scan_params; /* under scan_mx */
+static atomic_bool scanning, active_scan;
+static struct ble_gap_event_listener listener;
 
 /* Bluedroid hands over a scannable advertisement and its scan response as
  * one record; NimBLE reports them apart. The last scannable advertisement
@@ -43,7 +53,7 @@ static struct ble_gap_disc_params scan_params;
 static espos_ble_adv_t held;
 static bool holding;
 
-void espos_ble_nimble_gatt_init(const espos_ble_callbacks_t *cb, uint8_t address_type);
+void espos_ble_nimble_gatt_init(const espos_ble_callbacks_t *cb);
 
 static void reverse_address(uint8_t out[6], const uint8_t in[6])
 {
@@ -96,9 +106,7 @@ static int scan_event(struct ble_gap_event *event, void *arg)
     memcpy(adv.adv_data, report->data, len);
     adv.adv_data_len = (uint8_t)len;
 
-    portENTER_CRITICAL(&scan_lock);
-    bool active = !scan_params.passive;
-    portEXIT_CRITICAL(&scan_lock);
+    bool active = atomic_load(&active_scan);
     bool scannable = report->event_type == BLE_HCI_ADV_RPT_EVTYPE_ADV_IND ||
                      report->event_type == BLE_HCI_ADV_RPT_EVTYPE_SCAN_IND;
     if (active && scannable) {
@@ -118,34 +126,63 @@ uint8_t espos_ble_peer_addr_type(const uint8_t address[6])
     return type;
 }
 
-/* Runs on the host task, and on the caller's task from scan_start. A stop
- * that lands between the check and the start is caught by the second check:
- * either the stop sees the discovery and cancels it, or this does. */
-static esp_err_t start_wanted_scan(void)
+static int disc_event(struct ble_gap_event *event, void *arg)
 {
-    portENTER_CRITICAL(&scan_lock);
-    bool wanted = scan_wanted;
-    struct ble_gap_disc_params params = scan_params;
-    portEXIT_CRITICAL(&scan_lock);
-    if (!wanted || !atomic_load(&synced)) return ESP_OK;
-    /* New parameters take effect only on a fresh discovery. */
-    if (ble_gap_disc_active()) ble_gap_disc_cancel();
-    int rc = ble_gap_disc(own_type, BLE_HS_FOREVER, &params, scan_event, NULL);
-    if (rc != 0 && rc != BLE_HS_EALREADY) {
+    (void)arg;
+    /* Reports arrive through the listener; only the end matters here. */
+    if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) atomic_store(&scanning, false);
+    return 0;
+}
+
+/* Brings the controller in line with scan_wanted. restart: start a running
+ * scan again, for new parameters or after a connect. Caller holds scan_mx. */
+static esp_err_t reconcile(bool restart)
+{
+    /* on_sync, and the end of the connect, call this again. */
+    if (!atomic_load(&synced) || ble_gap_conn_active()) return ESP_OK;
+    if (atomic_load(&scanning) && (!scan_wanted || restart)) {
+        /* Sends the disable even when the host lost track of the discovery. */
+        ble_gap_disc_cancel();
+        atomic_store(&scanning, false);
+    }
+    if (!scan_wanted || atomic_load(&scanning)) return ESP_OK;
+    atomic_store(&active_scan, !scan_params.passive);
+    int rc = ble_gap_disc(own_type, BLE_HS_FOREVER, &scan_params, disc_event, NULL);
+    if (rc != 0) {
         ESP_LOGE(TAG, "scan start failed: %d", rc);
         return ESP_FAIL;
     }
-    portENTER_CRITICAL(&scan_lock);
-    wanted = scan_wanted;
-    portEXIT_CRITICAL(&scan_lock);
-    if (!wanted && ble_gap_disc_active()) ble_gap_disc_cancel();
+    atomic_store(&scanning, true);
     return ESP_OK;
+}
+
+int espos_ble_nimble_connect(const ble_addr_t *peer, ble_gap_event_fn *cb, void *arg)
+{
+    xSemaphoreTake(scan_mx, portMAX_DELAY);
+    int rc = ble_gap_connect(own_type, peer, 30000, NULL, cb, arg);
+    xSemaphoreGive(scan_mx);
+    return rc;
+}
+
+/* Called on the host task when a connect has ended, either way. */
+void espos_ble_nimble_connect_done(void)
+{
+    xSemaphoreTake(scan_mx, portMAX_DELAY);
+    reconcile(true);
+    xSemaphoreGive(scan_mx);
+}
+
+static int on_gap_event(struct ble_gap_event *event, void *arg)
+{
+    if (event->type == BLE_GAP_EVENT_DISC) return scan_event(event, arg);
+    return 0;
 }
 
 static void on_reset(int reason)
 {
     ESP_LOGW(TAG, "host reset: %d", reason);
     atomic_store(&synced, false);
+    atomic_store(&scanning, false);
 }
 
 static void on_sync(void)
@@ -154,10 +191,12 @@ static void on_sync(void)
     if (ble_hs_id_infer_auto(0, &own_type) || ble_hs_id_copy_addr(own_type, raw, NULL)) return;
     reverse_address(address, raw);
     espos_ble_format_mac(address, mac);
-    espos_ble_nimble_gatt_init(&callbacks, own_type);
+    espos_ble_nimble_gatt_init(&callbacks);
     atomic_store(&synced, true);
     /* A reset ends the discovery; nothing above this file restarts it. */
-    start_wanted_scan();
+    xSemaphoreTake(scan_mx, portMAX_DELAY);
+    reconcile(false);
+    xSemaphoreGive(scan_mx);
 }
 
 static void host_task(void *arg)
@@ -182,6 +221,7 @@ esp_err_t espos_ble_backend_controller_only(void)
 esp_err_t espos_ble_backend_init(const espos_ble_callbacks_t *cb)
 {
     if (atomic_load(&initialised)) return ESP_OK;
+    if (!scan_mx) scan_mx = xSemaphoreCreateMutexStatic(&scan_mx_buf);
     callbacks = *cb;
     esp_err_t err = esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED
                         ? esp_nimble_init()
@@ -189,6 +229,11 @@ esp_err_t espos_ble_backend_init(const espos_ble_callbacks_t *cb)
     if (err != ESP_OK) return err;
     ble_hs_cfg.reset_cb = on_reset;
     ble_hs_cfg.sync_cb = on_sync;
+    int rc = ble_gap_event_listener_register(&listener, on_gap_event, NULL);
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        nimble_port_deinit();
+        return ESP_FAIL;
+    }
     nimble_port_freertos_init(host_task);
     atomic_store(&initialised, true);
     /* Waited for so the MAC is known when the gateway first reports, but a
@@ -211,9 +256,10 @@ esp_err_t espos_ble_backend_deinit(void)
     if (nimble_port_stop()) return ESP_FAIL;
     atomic_store(&synced, false);
     atomic_store(&initialised, false);
-    portENTER_CRITICAL(&scan_lock);
+    atomic_store(&scanning, false);
+    xSemaphoreTake(scan_mx, portMAX_DELAY);
     scan_wanted = false;
-    portEXIT_CRITICAL(&scan_lock);
+    xSemaphoreGive(scan_mx);
     holding = false;
     return nimble_port_deinit();
 }
@@ -235,28 +281,30 @@ esp_err_t espos_ble_scan_start(bool active, bool coded, uint16_t interval_ms, ui
     uint16_t window = ms_to_units(window_ms);
     /* The controller refuses a window longer than the interval. */
     if (window > interval) window = interval;
-    portENTER_CRITICAL(&scan_lock);
+    xSemaphoreTake(scan_mx, portMAX_DELAY);
     scan_wanted = true;
     scan_params = (struct ble_gap_disc_params) {
         .passive = !active,
         .itvl = interval,
         .window = window,
     };
-    portEXIT_CRITICAL(&scan_lock);
-    return start_wanted_scan();
+    esp_err_t err = reconcile(true);
+    xSemaphoreGive(scan_mx);
+    return err;
 }
 
+/* During a connect the scan stops once the connect ends, within its 30 s. */
 esp_err_t espos_ble_scan_stop(void)
 {
-    portENTER_CRITICAL(&scan_lock);
+    if (!scan_mx) return ESP_OK;
+    xSemaphoreTake(scan_mx, portMAX_DELAY);
     scan_wanted = false;
-    portEXIT_CRITICAL(&scan_lock);
-    if (!atomic_load(&synced) || !ble_gap_disc_active()) return ESP_OK;
-    int rc = ble_gap_disc_cancel();
-    return rc == 0 || rc == BLE_HS_EALREADY ? ESP_OK : ESP_FAIL;
+    esp_err_t err = reconcile(false);
+    xSemaphoreGive(scan_mx);
+    return err;
 }
 
-bool espos_ble_is_scanning(void) { return atomic_load(&synced) && ble_gap_disc_active(); }
+bool espos_ble_is_scanning(void) { return atomic_load(&synced) && atomic_load(&scanning); }
 bool espos_ble_scan_extended(void) { return false; }
 uint32_t espos_ble_ext_adv_dropped(void) { return 0; }
 esp_err_t espos_ble_gap_reclaim(void) { return ESP_OK; }

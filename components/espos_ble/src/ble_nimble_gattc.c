@@ -38,13 +38,8 @@ typedef struct {
 
 static slot_t slots[CONFIG_ESPOS_BLE_GATTC_MAX_CONN];
 static espos_ble_callbacks_t callbacks;
-static uint8_t own_type;
 
-void espos_ble_nimble_gatt_init(const espos_ble_callbacks_t *cb, uint8_t address_type)
-{
-    callbacks = *cb;
-    own_type = address_type;
-}
+void espos_ble_nimble_gatt_init(const espos_ble_callbacks_t *cb) { callbacks = *cb; }
 
 static int index_of(const slot_t *s) { return (int)(s - slots); }
 
@@ -192,6 +187,8 @@ static int mtu_done(uint16_t conn, const struct ble_gatt_error *err, uint16_t mt
 }
 
 static int connection_event(struct ble_gap_event *event, void *arg);
+int espos_ble_nimble_connect(const ble_addr_t *peer, ble_gap_event_fn *cb, void *arg);
+void espos_ble_nimble_connect_done(void);
 
 /* Starts the next waiting connect. Runs on the host task once a connect has
  * finished, which is when NimBLE takes the next one. */
@@ -200,7 +197,7 @@ static void start_pending(void)
     for (size_t i = 0; i < CONFIG_ESPOS_BLE_GATTC_MAX_CONN; i++) {
         slot_t *s = &slots[i];
         if (!atomic_exchange(&s->pending, false)) continue;
-        int rc = ble_gap_connect(own_type, &s->peer, 30000, NULL, connection_event, s);
+        int rc = espos_ble_nimble_connect(&s->peer, connection_event, s);
         if (rc == 0) return;
         if (rc == BLE_HS_EALREADY) {
             atomic_store(&s->pending, true);
@@ -226,6 +223,7 @@ static int connection_event(struct ble_gap_event *event, void *arg)
             }
         }
         start_pending();
+        espos_ble_nimble_connect_done();
         break;
     case BLE_GAP_EVENT_DISCONNECT:
         atomic_store(&s->ready, false);
@@ -274,7 +272,7 @@ int espos_ble_gatt_connect(const char *mac, const char *service)
          * it. A connect that ended before the flag was set started nothing,
          * so this tries again; a few rounds cover any interleaving. */
         for (int tries = 0; tries < 3; tries++) {
-            int rc = ble_gap_connect(own_type, &peer, 30000, NULL, connection_event, s);
+            int rc = espos_ble_nimble_connect(&peer, connection_event, s);
             if (rc == 0) return (int)i;
             if (rc != BLE_HS_EALREADY) break;
             atomic_store(&s->pending, true);
