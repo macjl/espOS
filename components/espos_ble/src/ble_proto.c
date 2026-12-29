@@ -117,25 +117,41 @@ static void bw_long(body_writer_t *w, long v)
     bw_raw(w, num);
 }
 
-/* Resolve the name from the queued payload. Prefer the complete local name
- * (AD type 0x09) to the shortened one (0x08), even when it comes later.
+/* Resolve the name from the queued payload the way the callback did with
+ * esp_ble_resolve_adv_data_by_type(): the first complete local name (AD type
+ * 0x09) unless it is empty, else the first shortened one (0x08). Later fields
+ * of a type already seen are ignored, even when the first one was empty.
  * Legacy reports can end in padding or an incomplete AD structure. */
+static void copy_name(char name[ESPOS_BLE_NAME_MAX], const uint8_t *src, size_t n)
+{
+    if (n >= ESPOS_BLE_NAME_MAX) n = ESPOS_BLE_NAME_MAX - 1;
+    memcpy(name, src, n);
+    name[n] = '\0';
+}
+
 static void adv_name(const espos_ble_adv_t *adv, char name[ESPOS_BLE_NAME_MAX])
 {
+    bool complete_seen = false, short_seen = false;
+    size_t short_pos = 0, short_len = 0;
     name[0] = '\0';
     for (size_t pos = 0; pos < adv->adv_data_len;) {
         size_t len = adv->adv_data[pos++];
         if (!len || len > adv->adv_data_len - pos) break;
         uint8_t type = adv->adv_data[pos];
-        if (len > 1 && (type == 0x09 || (type == 0x08 && !name[0]))) {
-            size_t n = len - 1;
-            if (n >= ESPOS_BLE_NAME_MAX) n = ESPOS_BLE_NAME_MAX - 1;
-            memcpy(name, &adv->adv_data[pos + 1], n);
-            name[n] = '\0';
-            if (type == 0x09) break;
+        if (type == 0x09 && !complete_seen) {
+            complete_seen = true;
+            if (len > 1) {
+                copy_name(name, &adv->adv_data[pos + 1], len - 1);
+                return;
+            }
+        } else if (type == 0x08 && !short_seen) {
+            short_seen = true;
+            short_pos = pos + 1;
+            short_len = len - 1;
         }
         pos += len;
     }
+    if (short_len) copy_name(name, &adv->adv_data[short_pos], short_len);
 }
 
 static void write_body(body_writer_t *w, const espos_ble_adv_batch_t *batch)

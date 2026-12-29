@@ -192,6 +192,19 @@ TEST_CASE("complete name wins over a shortened name, with fallback for empty fie
     assert_same(1, 2, ads, names, sizeof(ads) / sizeof(ads[0]));
 }
 
+TEST_CASE("only the first field of each name type counts, as the IDF resolver did", "[adv_body]")
+{
+    /* An empty first shortened name hides a later one; an empty complete name
+     * falls back to the first shortened name, not to a later complete one. */
+    const char *names[] = { NULL, "S", "ab" };
+    espos_ble_adv_t ads[] = {
+        { .adv_data = { 2, 8, 0, 2, 8, 'X' }, .adv_data_len = 6 },
+        { .adv_data = { 1, 9, 2, 9, 'X', 2, 8, 'S' }, .adv_data_len = 8 },
+        { .adv_data = { 3, 8, 'a', 'b', 2, 8, 'X' }, .adv_data_len = 7 },
+    };
+    assert_same(1, 2, ads, names, sizeof(ads) / sizeof(ads[0]));
+}
+
 TEST_CASE("name decoding stops at padding and malformed fields without changing the payload", "[adv_body]")
 {
     const char *names[] = { NULL, NULL, NULL, "ab", NULL };
