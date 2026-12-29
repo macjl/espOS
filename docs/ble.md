@@ -192,7 +192,9 @@ then enable `CONFIG_ESPOS_BLE_NIMBLE`. Set both `CONFIG_BT_NIMBLE_MAX_CONNECTION
 and `CONFIG_BTDM_CTRL_BLE_MAX_CONN` to at least `CONFIG_ESPOS_BLE_GATTC_MAX_CONN`.
 Bluedroid remains the default. As with Bluedroid, an active scan forwards a
 scannable advertisement and its scan response as one record, and GATT sessions
-opened at the same time connect one after another. Passive scanning and HTTP
+opened at the same time connect one after another. The backend holds one
+advertisement while it waits for its response: when another device's report
+comes in between, both parts are still forwarded, as two records. Passive scanning and HTTP
 forwarding were measured on an ESP32-WROOM in a build that also carried the
 streamed POSTs and compact records, before the backend changes that followed;
 active scanning and GATT sessions are not tested against real peripherals.
