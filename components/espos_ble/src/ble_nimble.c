@@ -48,9 +48,19 @@ static atomic_bool scanning, active_scan;
 /* scan_wanted for the host task: a stop during a connect reaches the radio
  * only when the connect ends, and the gateway must hear nothing after it. */
 static atomic_bool forwarding;
-/* Bumped when the controller drops the scan on its own (host reset, end of
- * discovery), so a start racing it does not mark the scan running. */
-static atomic_uint scan_gen;
+/* Bumped whenever the scan ends without this file ending it (a host reset,
+ * the end of the discovery), together with clearing scanning under
+ * state_lock, so a start racing it does not mark the scan running. */
+static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
+static unsigned scan_gen;
+
+static void scan_dropped(void)
+{
+    portENTER_CRITICAL(&state_lock);
+    scan_gen++;
+    atomic_store(&scanning, false);
+    portEXIT_CRITICAL(&state_lock);
+}
 static struct ble_gap_event_listener listener;
 
 /* Bluedroid hands over a scannable advertisement and its scan response as
@@ -150,8 +160,7 @@ static int disc_event(struct ble_gap_event *event, void *arg)
     (void)arg;
     /* Reports arrive through the listener; only the end matters here. */
     if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) {
-        atomic_fetch_add(&scan_gen, 1);
-        atomic_store(&scanning, false);
+        scan_dropped();
         flush_held();
     }
     return 0;
@@ -166,7 +175,8 @@ static esp_err_t reconcile(bool restart)
     if (atomic_load(&scanning) && (!scan_wanted || restart)) {
         /* Sends the disable even when the host lost track of the discovery. */
         int rc = ble_gap_disc_cancel();
-        if (rc != 0 && rc != BLE_HS_EALREADY) {
+        /* Command Disallowed: the controller was not scanning. */
+        if (rc != 0 && rc != BLE_HS_EALREADY && rc != BLE_HS_HCI_ERR(BLE_ERR_CMD_DISALLOWED)) {
             ESP_LOGE(TAG, "scan stop failed: %d", rc);
             return ESP_FAIL;
         }
@@ -174,16 +184,30 @@ static esp_err_t reconcile(bool restart)
     }
     if (!scan_wanted || atomic_load(&scanning)) return ESP_OK;
     atomic_store(&active_scan, !scan_params.passive);
-    unsigned gen = atomic_load(&scan_gen);
-    int rc = ble_gap_disc(own_type, BLE_HS_FOREVER, &scan_params, disc_event, NULL);
-    if (rc != 0) {
-        ESP_LOGE(TAG, "scan start failed: %d", rc);
-        return ESP_FAIL;
+    for (int tries = 0; tries < 2; tries++) {
+        portENTER_CRITICAL(&state_lock);
+        unsigned gen = scan_gen;
+        portEXIT_CRITICAL(&state_lock);
+        int rc = ble_gap_disc(own_type, BLE_HS_FOREVER, &scan_params, disc_event, NULL);
+        portENTER_CRITICAL(&state_lock);
+        bool same = scan_gen == gen;
+        if (same && rc == 0) atomic_store(&scanning, true);
+        portEXIT_CRITICAL(&state_lock);
+        if (same) {
+            if (rc == 0) return ESP_OK;
+            ESP_LOGE(TAG, "scan start failed: %d", rc);
+            return ESP_FAIL;
+        }
+        /* The scan ended or the host reset meanwhile, before the start or
+         * after it: stop whatever runs, then start again, or leave that to
+         * on_sync, which waits for scan_mx. The disable is best effort: a
+         * refusal means the controller does not scan, and the retry
+         * reports any other trouble. */
+        if (rc == 0) ble_gap_disc_cancel();
+        if (!atomic_load(&synced)) return ESP_OK;
     }
-    /* A reset since then took the scan with it; on_sync, waiting for
-     * scan_mx, starts it again. */
-    if (atomic_load(&scan_gen) == gen) atomic_store(&scanning, true);
-    return ESP_OK;
+    ESP_LOGE(TAG, "scan start kept racing the end of the scan");
+    return ESP_FAIL;
 }
 
 int espos_ble_nimble_connect(const ble_addr_t *peer, ble_gap_event_fn *cb, void *arg)
@@ -211,9 +235,8 @@ static int on_gap_event(struct ble_gap_event *event, void *arg)
 static void on_reset(int reason)
 {
     ESP_LOGW(TAG, "host reset: %d", reason);
-    atomic_fetch_add(&scan_gen, 1);
     atomic_store(&synced, false);
-    atomic_store(&scanning, false);
+    scan_dropped();
 }
 
 static void on_sync(void)
