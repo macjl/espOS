@@ -30,7 +30,8 @@ menu "espOS BLE gateway"
             A full batch goes out as soon as it is waiting. A partial one
             waits up to ble.post_int_ms, and so does the next POST after a
             failed one. The batch scratch is allocated once (76 bytes per
-            slot for legacy payloads). The JSON body is sent in 256-byte
+            slot with the 62-byte payload limit, more with a larger
+            ESPOS_BLE_ADV_DATA_MAX). The JSON body is sent in 256-byte
             pieces, so a larger batch increases the scratch space and the
             time spent sending, but does not need a full JSON buffer.
 

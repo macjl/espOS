@@ -238,8 +238,8 @@ static uint32_t free_heap_bytes(void)
 /* Scratch for one POST and for the control socket's upgrade headers. Not on
  * the stack: the batch alone is POST_BATCH_MAX * sizeof(espos_ble_adv_t)
  * (about 3 KiB for 40 legacy records, 10 KiB with 251-byte BLE 5 payloads).
- * A POST only runs once a token exists, so a stack overflow here would hide
- * until the device is fully provisioned. Not static either: .bss is internal
+ * A POST only runs once a Signal K server is known, so a stack overflow here
+ * would hide until one is found. Not static either: .bss is internal
  * RAM, and on a PSRAM board this scratch belongs in PSRAM; espos_ble_start()
  * allocates them once, PSRAM first. Only the gateway task touches them, and
  * never with the cache off. esp_websocket_client_init() copies the headers. */
