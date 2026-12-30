@@ -52,7 +52,7 @@ static struct {
 
 static struct {
     int connected, disconnected, errors, notifies, reads, writes_done;
-    int last_id, last_reason;
+    int last_id, last_reason, done_before_error;
     bool last_ok;
     char last_error[32], last_uuid[ESPOS_BLE_UUID_MAX];
     uint8_t last_data[8];
@@ -228,6 +228,7 @@ static void on_disconnected(int id, int reason, void *arg)
 static void on_error(int id, const char *error, void *arg)
 {
     (void)arg;
+    cb.done_before_error = st.connect_done_calls;
     cb.errors++;
     cb.last_id = id;
     snprintf(cb.last_error, sizeof(cb.last_error), "%s", error);
@@ -446,6 +447,8 @@ TEST_CASE("a failed connect reports an error and frees the slot", "[nimble_gattc
     TEST_ASSERT_EQUAL_STRING("connect failed", cb.last_error);
     TEST_ASSERT_FALSE(atomic_load(&slots[0].used));
     TEST_ASSERT_EQUAL_INT(1, st.connect_done_calls);
+    /* The connect's owner is let go before the slot is free for reuse. */
+    TEST_ASSERT_EQUAL_INT(1, cb.done_before_error);
 }
 
 TEST_CASE("a second connect waits for the first and then starts", "[nimble_gattc]")

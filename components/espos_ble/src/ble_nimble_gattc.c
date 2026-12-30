@@ -220,6 +220,11 @@ static int connection_event(struct ble_gap_event *event, void *arg)
     slot_t *s = arg;
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
+        /* Before fail() frees the slot: a connect started on the reused slot
+         * would otherwise lose its owner to this one's end. The scan comes
+         * first too, or a stop deferred by this connect would wait for the
+         * next one. */
+        espos_ble_nimble_connect_done(s);
         if (event->connect.status) {
             /* EAPP: cancelled, here only by a scan stop (a close is silent). */
             fail(s, event->connect.status == BLE_HS_EAPP ? "connect cancelled" : "connect failed");
@@ -231,9 +236,6 @@ static int connection_event(struct ble_gap_event *event, void *arg)
                 mtu_done(s->conn, NULL, 0, s);
             }
         }
-        /* The scan first: a stop deferred by this connect would otherwise
-         * wait for the next one too. */
-        espos_ble_nimble_connect_done(s);
         start_pending();
         break;
     case BLE_GAP_EVENT_DISCONNECT:
