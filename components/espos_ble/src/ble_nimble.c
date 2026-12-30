@@ -68,13 +68,16 @@ static void scan_dropped(void)
 static struct ble_gap_event_listener listener;
 
 /* Bluedroid hands over a scannable advertisement and its scan response as
- * one record; NimBLE reports them apart. The last scannable advertisement
- * waits here for its response, which follows within a millisecond when it
- * comes at all; held_timer forwards it alone otherwise. Host task only: the
- * timer runs on the host's event queue. */
+ * one record; NimBLE reports them apart. A scannable advertisement waits here
+ * for its response, which follows within a millisecond when it comes at all,
+ * and goes alone after HELD_MAX_MS. A few wait at once, keyed by address, so
+ * other advertisers heard in between do not split them; when all are taken
+ * the oldest goes alone. Host task only: the timer runs on the host's event
+ * queue. */
 #define HELD_MAX_MS 100
-static espos_ble_adv_t held;
-static bool holding;
+#define HELD_SLOTS  4
+static espos_ble_adv_t held[HELD_SLOTS];
+static bool holding[HELD_SLOTS];
 static struct ble_npl_callout held_timer;
 
 void espos_ble_nimble_gatt_init(const espos_ble_callbacks_t *cb);
@@ -84,6 +87,8 @@ static void reverse_address(uint8_t out[6], const uint8_t in[6])
     for (size_t i = 0; i < 6; i++) out[i] = in[5 - i];
 }
 
+static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
+
 static void emit(const espos_ble_adv_t *adv)
 {
     if (!atomic_load(&forwarding)) return;
@@ -91,18 +96,78 @@ static void emit(const espos_ble_adv_t *adv)
     if (callbacks.on_advertisement) callbacks.on_advertisement(adv, callbacks.arg);
 }
 
+static void flush_slot(size_t i)
+{
+    holding[i] = false;
+    emit(&held[i]);
+}
+
+/* Times the oldest one waiting; with none waiting, stops the timer. */
+static void arm_held_timer(void)
+{
+    uint32_t now = now_ms(), wait = 0;
+    bool any = false;
+    for (size_t i = 0; i < HELD_SLOTS; i++) {
+        if (!holding[i]) continue;
+        uint32_t age = now - held[i].received_ms;
+        uint32_t left = age >= HELD_MAX_MS ? 1 : HELD_MAX_MS - age;
+        if (!any || left < wait) wait = left;
+        any = true;
+    }
+    if (any) {
+        /* One tick more: the conversion rounds down, and a timer early by
+         * less than a tick would find nothing due and fire again at once. */
+        ble_npl_callout_reset(&held_timer, ble_npl_time_ms_to_ticks32(wait) + 1);
+    } else {
+        ble_npl_callout_stop(&held_timer);
+    }
+}
+
 static void flush_held(void)
 {
-    if (!holding) return;
-    holding = false;
+    for (size_t i = 0; i < HELD_SLOTS; i++) {
+        if (holding[i]) flush_slot(i);
+    }
     ble_npl_callout_stop(&held_timer);
-    emit(&held);
 }
 
 static void held_expired(struct ble_npl_event *ev)
 {
     (void)ev;
-    flush_held();
+    uint32_t now = now_ms();
+    for (size_t i = 0; i < HELD_SLOTS; i++) {
+        if (holding[i] && now - held[i].received_ms >= HELD_MAX_MS) flush_slot(i);
+    }
+    arm_held_timer();
+}
+
+static int held_by(const uint8_t address[6])
+{
+    for (size_t i = 0; i < HELD_SLOTS; i++) {
+        if (holding[i] && !memcmp(held[i].address, address, 6)) return (int)i;
+    }
+    return -1;
+}
+
+static void hold(const espos_ble_adv_t *adv)
+{
+    int slot = held_by(adv->address);
+    /* The same advertiser again: its response did not come. */
+    if (slot >= 0) flush_slot((size_t)slot);
+    slot = -1;
+    for (size_t i = 0; i < HELD_SLOTS && slot < 0; i++) {
+        if (!holding[i]) slot = (int)i;
+    }
+    if (slot < 0) {
+        slot = 0;
+        for (size_t i = 1; i < HELD_SLOTS; i++) {
+            if ((int32_t)(held[i].received_ms - held[slot].received_ms) < 0) slot = (int)i;
+        }
+        flush_slot((size_t)slot);
+    }
+    held[slot] = *adv;
+    holding[slot] = true;
+    arm_held_timer();
 }
 
 static int scan_event(struct ble_gap_event *event, void *arg)
@@ -116,20 +181,23 @@ static int scan_event(struct ble_gap_event *event, void *arg)
     espos_ble_addr_types_note(&peers, address, report->addr.type);
     portEXIT_CRITICAL(&peers_lock);
 
-    bool response = report->event_type == BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP;
-    if (holding && (!response || memcmp(held.address, address, sizeof(address)))) flush_held();
-    if (response && holding) {
-        /* Truncated past the limit, as the Bluedroid scanner does. */
-        size_t room = ESPOS_BLE_ADV_DATA_MAX - held.adv_data_len;
-        size_t len = report->length_data < room ? report->length_data : room;
-        memcpy(held.adv_data + held.adv_data_len, report->data, len);
-        held.adv_data_len += (uint8_t)len;
-        flush_held();
-        return 0;
+    if (report->event_type == BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP) {
+        int slot = held_by(address);
+        if (slot >= 0) {
+            /* Truncated past the limit, as the Bluedroid scanner does. */
+            espos_ble_adv_t *adv = &held[slot];
+            size_t room = ESPOS_BLE_ADV_DATA_MAX - adv->adv_data_len;
+            size_t len = report->length_data < room ? report->length_data : room;
+            memcpy(adv->adv_data + adv->adv_data_len, report->data, len);
+            adv->adv_data_len += (uint8_t)len;
+            flush_slot((size_t)slot);
+            arm_held_timer();
+            return 0;
+        }
     }
 
     espos_ble_adv_t adv = {
-        .received_ms = (uint32_t)(esp_timer_get_time() / 1000),
+        .received_ms = now_ms(),
         .rssi = report->rssi,
     };
     memcpy(adv.address, address, sizeof(address));
@@ -138,13 +206,10 @@ static int scan_event(struct ble_gap_event *event, void *arg)
     memcpy(adv.adv_data, report->data, len);
     adv.adv_data_len = (uint8_t)len;
 
-    bool active = atomic_load(&active_scan);
     bool scannable = report->event_type == BLE_HCI_ADV_RPT_EVTYPE_ADV_IND ||
                      report->event_type == BLE_HCI_ADV_RPT_EVTYPE_SCAN_IND;
-    if (active && scannable) {
-        held = adv;
-        holding = true;
-        ble_npl_callout_reset(&held_timer, ble_npl_time_ms_to_ticks32(HELD_MAX_MS));
+    if (atomic_load(&active_scan) && scannable) {
+        hold(&adv);
         return 0;
     }
     emit(&adv);
@@ -336,7 +401,7 @@ esp_err_t espos_ble_backend_init(const espos_ble_callbacks_t *cb)
         nimble_port_deinit();
         return ESP_FAIL;
     }
-    holding = false;
+    memset(holding, 0, sizeof(holding));
     ble_npl_callout_init(&held_timer, nimble_port_get_dflt_eventq(), held_expired, NULL);
     nimble_port_freertos_init(host_task);
     atomic_store(&initialised, true);
@@ -365,7 +430,7 @@ esp_err_t espos_ble_backend_deinit(void)
     scan_wanted = false;
     atomic_store(&forwarding, false);
     xSemaphoreGive(scan_mx);
-    holding = false;
+    memset(holding, 0, sizeof(holding));
     ble_npl_callout_deinit(&held_timer);
     return nimble_port_deinit();
 }
