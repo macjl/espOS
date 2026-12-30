@@ -742,8 +742,16 @@ static void handle_gatt_write(cJSON *doc)
         sess_unlock();
         return;
     }
-    espos_ble_gatt_write(s->conn_handle, uuid->valuestring, buf, (size_t)len,
-                         espos_ble_parse_write_mode(doc));
+    esp_err_t err = espos_ble_gatt_write(s->conn_handle, uuid->valuestring, buf, (size_t)len,
+                                         espos_ble_parse_write_mode(doc));
+    /* A write refused here gets no completion event, so the server hears it
+     * now or never. */
+    if (err != ESP_OK && err != ESP_ERR_NOT_FINISHED) {
+        char sid_copy[sizeof(s->session_id)];
+        snprintf(sid_copy, sizeof(sid_copy), "%s", s->session_id);
+        send_gatt_event("gatt_error", sid_copy, uuid->valuestring, NULL,
+                        err == ESP_ERR_INVALID_SIZE ? "write too long" : "write failed", -1);
+    }
     sess_unlock();
 }
 

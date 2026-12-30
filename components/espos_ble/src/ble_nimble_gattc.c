@@ -376,8 +376,20 @@ esp_err_t espos_ble_gatt_write(int id, const char *uuid, const uint8_t *data, si
     if (len > BLE_ATT_ATTR_MAX_LEN) return ESP_ERR_INVALID_SIZE;
     characteristic_t *ch = by_uuid(s, uuid);
     if (!ch) return ESP_ERR_NOT_FOUND;
+    /* NimBLE cuts a PDU to the MTU without a word. A write with response
+     * goes as a long write then, as Bluedroid sends it; a write without
+     * response has no such form and is refused rather than sent short. */
+    uint16_t mtu = ble_att_mtu(s->conn);
+    bool long_value = mtu > 3 && len > (size_t)(mtu - 3);
     if (mode == ESPOS_BLE_WRITE_NO_RESPONSE) {
+        if (long_value) return ESP_ERR_INVALID_SIZE;
         return ble_gattc_write_no_rsp_flat(s->conn, ch->value, data, len) == 0 ? ESP_ERR_NOT_FINISHED : ESP_FAIL;
+    }
+    if (long_value) {
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(data, (uint16_t)len);
+        if (!om) return ESP_ERR_NO_MEM;
+        /* The procedure owns om from here, on failure too. */
+        return ble_gattc_write_long(s->conn, ch->value, 0, om, write_done, s) == 0 ? ESP_OK : ESP_FAIL;
     }
     return ble_gattc_write_flat(s->conn, ch->value, data, len, write_done, s) == 0 ? ESP_OK : ESP_FAIL;
 }
