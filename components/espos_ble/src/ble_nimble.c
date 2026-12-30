@@ -48,6 +48,10 @@ static atomic_bool scanning, active_scan;
 /* scan_wanted for the host task: a stop during a connect reaches the radio
  * only when the connect ends, and the gateway must hear nothing after it. */
 static atomic_bool forwarding;
+/* The slot whose connect runs, so a close cancels only its own, and
+ * whether a scan stop has cancelled it already. Under scan_mx. */
+static const void *connect_owner;
+static bool stop_cancelled;
 /* Bumped whenever the scan ends without this file ending it (a host reset,
  * the end of the discovery), together with clearing scanning under
  * state_lock, so a start racing it does not mark the scan running. */
@@ -210,19 +214,63 @@ static esp_err_t reconcile(bool restart)
     return ESP_FAIL;
 }
 
-int espos_ble_nimble_connect(const ble_addr_t *peer, ble_gap_event_fn *cb, void *arg)
+/* BLE_HS_EAPP when closing is set: checked under scan_mx, so a close either
+ * stops the start or finds the connect its own to cancel. */
+int espos_ble_nimble_connect(const ble_addr_t *peer, ble_gap_event_fn *cb, void *arg, const atomic_bool *closing)
 {
     xSemaphoreTake(scan_mx, portMAX_DELAY);
-    int rc = ble_gap_connect(own_type, peer, 30000, NULL, cb, arg);
+    int rc = BLE_HS_EAPP;
+    if (!closing || !atomic_load(closing)) {
+        rc = ble_gap_connect(own_type, peer, 30000, NULL, cb, arg);
+        if (rc == 0) {
+            connect_owner = arg;
+            stop_cancelled = false;
+        }
+    }
     xSemaphoreGive(scan_mx);
     return rc;
 }
 
-/* Called on the host task when a connect has ended, either way. */
-void espos_ble_nimble_connect_done(void)
+/* A connect holds the scan on (see scan_mx); with the scan no longer
+ * wanted, cancelling the connect is what stops it, from the connect's end.
+ * Once per connect. Caller holds scan_mx. */
+static esp_err_t cancel_for_stop(void)
+{
+    if (stop_cancelled || scan_wanted || !atomic_load(&synced) || !atomic_load(&scanning) ||
+        !ble_gap_conn_active()) {
+        return ESP_OK;
+    }
+    int rc = ble_gap_conn_cancel();
+    /* Already: the connect ended meanwhile, and its end stops the scan. */
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        ESP_LOGE(TAG, "connect cancel for scan stop failed: %d", rc);
+        return ESP_FAIL;
+    }
+    stop_cancelled = true;
+    return ESP_OK;
+}
+
+/* BLE_HS_EALREADY when owner's connect is not the one running. */
+int espos_ble_nimble_connect_cancel(const void *owner)
 {
     xSemaphoreTake(scan_mx, portMAX_DELAY);
-    reconcile(true);
+    int rc = owner && connect_owner == owner ? ble_gap_conn_cancel() : BLE_HS_EALREADY;
+    xSemaphoreGive(scan_mx);
+    return rc;
+}
+
+/* Called on the host task when owner's connect has ended, either way. A
+ * connect another task started since then keeps its owner, and holds the
+ * scan as any connect does. */
+void espos_ble_nimble_connect_done(const void *owner)
+{
+    xSemaphoreTake(scan_mx, portMAX_DELAY);
+    if (connect_owner == owner) connect_owner = NULL;
+    if (ble_gap_conn_active()) {
+        cancel_for_stop();
+    } else {
+        reconcile(true);
+    }
     xSemaphoreGive(scan_mx);
 }
 
@@ -352,14 +400,17 @@ esp_err_t espos_ble_scan_start(bool active, bool coded, uint16_t interval_ms, ui
     return err;
 }
 
-/* During a connect the scan stops once the connect ends, within its 30 s. */
+/* The scan cannot be stopped while a connect runs (see scan_mx), so a stop
+ * then cancels the connect, whose end stops the scan within milliseconds.
+ * The session reports "connect cancelled" and may be opened again: that
+ * connect runs without the scan, as Bluedroid's would. */
 esp_err_t espos_ble_scan_stop(void)
 {
     if (!scan_mx) return ESP_OK;
     xSemaphoreTake(scan_mx, portMAX_DELAY);
     scan_wanted = false;
     atomic_store(&forwarding, false);
-    esp_err_t err = reconcile(false);
+    esp_err_t err = ble_gap_conn_active() ? cancel_for_stop() : reconcile(false);
     xSemaphoreGive(scan_mx);
     return err;
 }

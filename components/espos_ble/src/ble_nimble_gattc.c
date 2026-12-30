@@ -189,8 +189,9 @@ static int mtu_done(uint16_t conn, const struct ble_gatt_error *err, uint16_t mt
 }
 
 static int connection_event(struct ble_gap_event *event, void *arg);
-int espos_ble_nimble_connect(const ble_addr_t *peer, ble_gap_event_fn *cb, void *arg);
-void espos_ble_nimble_connect_done(void);
+int espos_ble_nimble_connect(const ble_addr_t *peer, ble_gap_event_fn *cb, void *arg, const atomic_bool *closing);
+int espos_ble_nimble_connect_cancel(const void *owner);
+void espos_ble_nimble_connect_done(const void *owner);
 
 /* Starts the next waiting connect. Runs on the host task once a connect has
  * finished, which is when NimBLE takes the next one. */
@@ -199,8 +200,13 @@ static void start_pending(void)
     for (size_t i = 0; i < CONFIG_ESPOS_BLE_GATTC_MAX_CONN; i++) {
         slot_t *s = &slots[i];
         if (!atomic_exchange(&s->pending, false)) continue;
-        int rc = espos_ble_nimble_connect(&s->peer, connection_event, s);
+        int rc = espos_ble_nimble_connect(&s->peer, connection_event, s, &s->closing);
         if (rc == 0) return;
+        /* Closed after this task took it off the queue: nobody else frees it. */
+        if (rc == BLE_HS_EAPP) {
+            atomic_store(&s->used, false);
+            continue;
+        }
         if (rc == BLE_HS_EALREADY) {
             atomic_store(&s->pending, true);
             return;
@@ -215,7 +221,8 @@ static int connection_event(struct ble_gap_event *event, void *arg)
     switch (event->type) {
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status) {
-            fail(s, "connect failed");
+            /* EAPP: cancelled, here only by a scan stop (a close is silent). */
+            fail(s, event->connect.status == BLE_HS_EAPP ? "connect cancelled" : "connect failed");
         } else {
             s->conn = event->connect.conn_handle;
             if (atomic_load(&s->closing)) {
@@ -226,7 +233,7 @@ static int connection_event(struct ble_gap_event *event, void *arg)
         }
         /* The scan first: a stop deferred by this connect would otherwise
          * wait for the next one too. */
-        espos_ble_nimble_connect_done();
+        espos_ble_nimble_connect_done(s);
         start_pending();
         break;
     case BLE_GAP_EVENT_DISCONNECT:
@@ -276,7 +283,7 @@ int espos_ble_gatt_connect(const char *mac, const char *service)
          * it. A connect that ended before the flag was set started nothing,
          * so this tries again; a few rounds cover any interleaving. */
         for (int tries = 0; tries < 3; tries++) {
-            int rc = espos_ble_nimble_connect(&peer, connection_event, s);
+            int rc = espos_ble_nimble_connect(&peer, connection_event, s, NULL);
             if (rc == 0) return (int)i;
             if (rc != BLE_HS_EALREADY) break;
             atomic_store(&s->pending, true);
@@ -302,8 +309,9 @@ esp_err_t espos_ble_gatt_disconnect(int id)
         return ESP_OK;
     }
     uint16_t conn = (uint16_t)atomic_load(&s->conn);
-    /* No link yet: this slot's connect is the one running, or about to be. */
-    int rc = conn == BLE_HS_CONN_HANDLE_NONE ? ble_gap_conn_cancel()
+    /* No link yet: cancel this slot's connect if it runs. One about to start
+     * sees closing, and a link already up is dropped by its CONNECT event. */
+    int rc = conn == BLE_HS_CONN_HANDLE_NONE ? espos_ble_nimble_connect_cancel(s)
                                              : ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
     return rc == 0 || rc == BLE_HS_EALREADY || rc == BLE_HS_ENOTCONN ? ESP_OK : ESP_FAIL;
 }
