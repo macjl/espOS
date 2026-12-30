@@ -1,9 +1,9 @@
 /* SPDX-FileCopyrightText: 2026 Dirk Wahrheit
  * SPDX-License-Identifier: Apache-2.0
  *
- * The slice of the NimBLE host API that ble_nimble_gattc.c uses, for the
- * linux host test: same names and shapes, implemented by the test as
- * recorders. Values that matter to the code under test (error codes, the
+ * The slice of the NimBLE host API that ble_nimble.c and ble_nimble_gattc.c
+ * use, for the linux host tests: same names and shapes, implemented by the
+ * tests as recorders. Values that matter to the code under test (error codes, the
  * CCCD UUID) are NimBLE's.
  */
 #pragma once
@@ -14,6 +14,7 @@
 #define BLE_HS_EALREADY             2
 #define BLE_HS_EDONE                14
 #define BLE_HS_ENOTCONN             7
+#define BLE_HS_EAPP                 9
 #define BLE_HS_ERR_HCI_BASE         0x200
 #define BLE_HS_CONN_HANDLE_NONE     0xffff
 #define BLE_ERR_REM_USER_CONN_TERM  0x13
@@ -21,9 +22,20 @@
 #define BLE_GATT_DSC_CLT_CFG_UUID16 0x2902
 #define BLE_UUID_STR_LEN            37
 
-#define BLE_GAP_EVENT_CONNECT    0
-#define BLE_GAP_EVENT_DISCONNECT 1
-#define BLE_GAP_EVENT_NOTIFY_RX  12
+#define BLE_GAP_EVENT_CONNECT       0
+#define BLE_GAP_EVENT_DISCONNECT    1
+#define BLE_GAP_EVENT_DISC          7
+#define BLE_GAP_EVENT_DISC_COMPLETE 8
+#define BLE_GAP_EVENT_NOTIFY_RX     12
+
+#define BLE_HS_FOREVER                     INT32_MAX
+#define BLE_ERR_CMD_DISALLOWED             0x0c
+#define BLE_HS_HCI_ERR(x)                  ((x) ? BLE_HS_ERR_HCI_BASE + (x) : 0)
+#define BLE_HCI_ADV_RPT_EVTYPE_ADV_IND     0
+#define BLE_HCI_ADV_RPT_EVTYPE_DIR_IND     1
+#define BLE_HCI_ADV_RPT_EVTYPE_SCAN_IND    2
+#define BLE_HCI_ADV_RPT_EVTYPE_NONCONN_IND 3
+#define BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP    4
 
 #define BLE_UUID_TYPE_16  16
 #define BLE_UUID_TYPE_128 128
@@ -87,9 +99,27 @@ struct ble_gatt_attr {
     struct os_mbuf *om;
 };
 
+struct ble_gap_disc_desc {
+    uint8_t event_type;
+    uint8_t length_data;
+    ble_addr_t addr;
+    int8_t rssi;
+    const uint8_t *data;
+};
+
+struct ble_gap_disc_params {
+    uint16_t itvl;
+    uint16_t window;
+    uint8_t filter_policy;
+    uint8_t limited : 1;
+    uint8_t passive : 1;
+    uint8_t filter_duplicates : 1;
+};
+
 struct ble_gap_event {
     uint8_t type;
     union {
+        struct ble_gap_disc_desc disc;
         struct {
             int status;
             uint16_t conn_handle;
@@ -118,6 +148,38 @@ typedef int ble_gatt_dsc_fn(uint16_t conn_handle, const struct ble_gatt_error *e
 typedef int ble_gatt_attr_fn(uint16_t conn_handle, const struct ble_gatt_error *error,
                              struct ble_gatt_attr *attr, void *arg);
 
+struct ble_gap_event_listener {
+    ble_gap_event_fn *fn;
+    void *arg;
+};
+
+struct ble_hs_cfg {
+    void (*reset_cb)(int reason);
+    void (*sync_cb)(void);
+};
+extern struct ble_hs_cfg ble_hs_cfg;
+
+struct ble_npl_event;
+typedef void ble_npl_event_fn(struct ble_npl_event *ev);
+struct ble_npl_eventq;
+struct ble_npl_callout {
+    ble_npl_event_fn *fn;
+};
+
+int ble_gap_event_listener_register(struct ble_gap_event_listener *listener, ble_gap_event_fn *fn, void *arg);
+int ble_gap_disc(uint8_t own_addr_type, int32_t duration_ms, const struct ble_gap_disc_params *params,
+                 ble_gap_event_fn *cb, void *cb_arg);
+int ble_gap_disc_cancel(void);
+int ble_gap_connect(uint8_t own_addr_type, const ble_addr_t *peer_addr, int32_t duration_ms,
+                    const struct ble_gap_conn_params *params, ble_gap_event_fn *cb, void *cb_arg);
+int ble_hs_id_infer_auto(int privacy, uint8_t *out_addr_type);
+int ble_hs_id_copy_addr(uint8_t id_addr_type, uint8_t *out_id_addr, int *out_is_nrpa);
+void ble_npl_callout_init(struct ble_npl_callout *co, struct ble_npl_eventq *evq, ble_npl_event_fn *fn,
+                          void *arg);
+int ble_npl_callout_reset(struct ble_npl_callout *co, uint32_t ticks);
+void ble_npl_callout_stop(struct ble_npl_callout *co);
+void ble_npl_callout_deinit(struct ble_npl_callout *co);
+uint32_t ble_npl_time_ms_to_ticks32(uint32_t ms);
 int ble_gap_conn_active(void);
 int ble_gap_conn_cancel(void);
 int ble_gap_terminate(uint16_t conn_handle, uint8_t hci_reason);
@@ -132,5 +194,8 @@ int ble_gattc_write_flat(uint16_t conn_handle, uint16_t attr_handle, const void 
                          ble_gatt_attr_fn *cb, void *cb_arg);
 int ble_gattc_write_no_rsp_flat(uint16_t conn_handle, uint16_t attr_handle, const void *data,
                                 uint16_t data_len);
+int ble_gattc_write_long(uint16_t conn_handle, uint16_t attr_handle, uint16_t offset, struct os_mbuf *txom,
+                         ble_gatt_attr_fn *cb, void *cb_arg);
+uint16_t ble_att_mtu(uint16_t conn_handle);
 char *ble_uuid_to_str(const ble_uuid_t *uuid, char *dst);
 uint16_t ble_uuid_u16(const ble_uuid_t *uuid);

@@ -25,6 +25,12 @@ static struct {
     void *connect_arg[4];
     int connect_done_calls;
     int cancel_calls, terminate_calls;
+    const void *cancel_owner, *done_owner;
+    uint16_t mtu;
+    int write_long_calls;
+    uint16_t write_offset;
+    uint8_t long_data[32];
+    struct os_mbuf long_om;
     uint16_t terminated;
     ble_gatt_mtu_fn *mtu_cb;
     void *mtu_arg, *svc_arg, *chr_arg, *dsc_arg;
@@ -59,8 +65,9 @@ uint8_t espos_ble_peer_addr_type(const uint8_t address[6])
     return 1;
 }
 
-int espos_ble_nimble_connect(const ble_addr_t *peer, ble_gap_event_fn *fn, void *arg)
+int espos_ble_nimble_connect(const ble_addr_t *peer, ble_gap_event_fn *fn, void *arg, const atomic_bool *closing)
 {
+    if (closing && atomic_load(closing)) return BLE_HS_EAPP;
     int i = st.connect_calls++;
     if (i < 4) {
         st.connect_peer[i] = *peer;
@@ -71,11 +78,40 @@ int espos_ble_nimble_connect(const ble_addr_t *peer, ble_gap_event_fn *fn, void 
     return st.connect_rc;
 }
 
-void espos_ble_nimble_connect_done(void) { st.connect_done_calls++; }
-int ble_gap_conn_active(void) { return st.conn_active; }
-int ble_gap_conn_cancel(void)
+void espos_ble_nimble_connect_done(const void *owner)
+{
+    st.connect_done_calls++;
+    st.done_owner = owner;
+}
+int espos_ble_nimble_connect_cancel(const void *owner)
 {
     st.cancel_calls++;
+    st.cancel_owner = owner;
+    return 0;
+}
+int ble_gap_conn_active(void) { return st.conn_active; }
+uint16_t ble_att_mtu(uint16_t conn_handle)
+{
+    (void)conn_handle;
+    return st.mtu;
+}
+struct os_mbuf *ble_hs_mbuf_from_flat(const void *buf, uint16_t len)
+{
+    st.long_om.data = buf;
+    st.long_om.len = len;
+    return &st.long_om;
+}
+int ble_gattc_write_long(uint16_t conn_handle, uint16_t attr_handle, uint16_t offset, struct os_mbuf *om,
+                         ble_gatt_attr_fn *fn, void *arg)
+{
+    (void)conn_handle;
+    st.write_long_calls++;
+    st.write_handle = attr_handle;
+    st.write_offset = offset;
+    st.write_len = om->len;
+    memcpy(st.long_data, om->data, om->len < sizeof(st.long_data) ? om->len : sizeof(st.long_data));
+    st.write_cb = fn;
+    st.write_arg = arg;
     return 0;
 }
 int ble_gap_terminate(uint16_t conn_handle, uint8_t hci_reason)
@@ -228,6 +264,7 @@ static void reset(void)
     memset(slots, 0, sizeof(slots));
     memset(&st, 0, sizeof(st));
     memset(&cb, 0, sizeof(cb));
+    st.mtu = 247;
     const espos_ble_callbacks_t callbacks_in = {
         .on_gatt_connected = on_connected,
         .on_gatt_disconnected = on_disconnected,
@@ -318,6 +355,7 @@ TEST_CASE("a session connects, discovers and reports connected", "[nimble_gattc]
     TEST_ASSERT_EQUAL_INT(1, cb.connected);
     TEST_ASSERT_EQUAL_INT(0, cb.last_id);
     TEST_ASSERT_EQUAL_INT(1, st.connect_done_calls);
+    TEST_ASSERT_EQUAL_PTR(&slots[0], st.done_owner);
     TEST_ASSERT_EQUAL_UINT32(1, espos_ble_gatt_active_count());
     TEST_ASSERT_EQUAL_UINT16(4, slots[0].chars[0].cccd);
     TEST_ASSERT_EQUAL_UINT16(0, slots[0].chars[1].cccd);
@@ -459,6 +497,7 @@ TEST_CASE("a close during the connect drops the link silently", "[nimble_gattc]"
     espos_ble_gatt_connect("AA:BB:CC:DD:EE:01", NULL);
     TEST_ASSERT_EQUAL_INT(ESP_OK, espos_ble_gatt_disconnect(0));
     TEST_ASSERT_EQUAL_INT(1, st.cancel_calls);
+    TEST_ASSERT_EQUAL_PTR(&slots[0], st.cancel_owner);
 
     /* The link was up before the cancel reached the controller. */
     send_connect(0, 0, 9);
@@ -470,12 +509,12 @@ TEST_CASE("a close during the connect drops the link silently", "[nimble_gattc]"
     TEST_ASSERT_FALSE(atomic_load(&slots[0].used));
 }
 
-TEST_CASE("a cancelled connect is not reported", "[nimble_gattc]")
+TEST_CASE("a connect cancelled by its close is not reported", "[nimble_gattc]")
 {
     reset();
     espos_ble_gatt_connect("AA:BB:CC:DD:EE:01", NULL);
     espos_ble_gatt_disconnect(0);
-    send_connect(0, 15 /* BLE_HS_EAPP */, BLE_HS_CONN_HANDLE_NONE);
+    send_connect(0, BLE_HS_EAPP, BLE_HS_CONN_HANDLE_NONE);
     TEST_ASSERT_EQUAL_INT(0, cb.errors);
     TEST_ASSERT_FALSE(atomic_load(&slots[0].used));
 }
@@ -539,4 +578,72 @@ TEST_CASE("a missing service fails the session", "[nimble_gattc]")
     TEST_ASSERT_EQUAL_INT(1, cb.errors);
     TEST_ASSERT_EQUAL_STRING("service not found", cb.last_error);
     TEST_ASSERT_EQUAL_INT(1, st.terminate_calls);
+}
+
+TEST_CASE("a write with response past the MTU goes as a long write", "[nimble_gattc]")
+{
+    reset();
+    espos_ble_gatt_connect("AA:BB:CC:DD:EE:01", NULL);
+    open_session(0, 7, &slots[0]);
+    st.mtu = 23;
+    uint8_t data[21];
+    memset(data, 0xa5, sizeof(data));
+
+    TEST_ASSERT_EQUAL_INT(ESP_OK, espos_ble_gatt_write(0, "2a1a", data, 20, ESPOS_BLE_WRITE_WITH_RESPONSE));
+    TEST_ASSERT_EQUAL_INT(1, st.write_calls);
+    TEST_ASSERT_EQUAL_INT(0, st.write_long_calls);
+
+    TEST_ASSERT_EQUAL_INT(ESP_OK,
+                          espos_ble_gatt_write(0, "2a1a", data, sizeof(data), ESPOS_BLE_WRITE_WITH_RESPONSE));
+    TEST_ASSERT_EQUAL_INT(1, st.write_calls);
+    TEST_ASSERT_EQUAL_INT(1, st.write_long_calls);
+    TEST_ASSERT_EQUAL_UINT16(6, st.write_handle);
+    TEST_ASSERT_EQUAL_UINT16(sizeof(data), st.write_len);
+    TEST_ASSERT_EQUAL_UINT16(0, st.write_offset);
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(data, st.long_data, sizeof(data));
+    struct ble_gatt_attr written = { .handle = 6 };
+    st.write_cb(7, &ok_status, &written, st.write_arg);
+    TEST_ASSERT_EQUAL_INT(1, cb.writes_done);
+    TEST_ASSERT_TRUE(cb.last_ok);
+}
+
+TEST_CASE("a write without response past the MTU is refused, not cut", "[nimble_gattc]")
+{
+    reset();
+    espos_ble_gatt_connect("AA:BB:CC:DD:EE:01", NULL);
+    open_session(0, 7, &slots[0]);
+    st.mtu = 23;
+    uint8_t data[21] = { 0 };
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_INVALID_SIZE,
+                          espos_ble_gatt_write(0, "2a1a", data, sizeof(data), ESPOS_BLE_WRITE_NO_RESPONSE));
+    TEST_ASSERT_EQUAL_INT(0, st.write_no_rsp_calls);
+    TEST_ASSERT_EQUAL_INT(ESP_ERR_NOT_FINISHED,
+                          espos_ble_gatt_write(0, "2a1a", data, 20, ESPOS_BLE_WRITE_NO_RESPONSE));
+}
+
+TEST_CASE("a connect cancelled for a scan stop is reported", "[nimble_gattc]")
+{
+    reset();
+    espos_ble_gatt_connect("AA:BB:CC:DD:EE:01", NULL);
+    send_connect(0, BLE_HS_EAPP, BLE_HS_CONN_HANDLE_NONE);
+    TEST_ASSERT_EQUAL_INT(1, cb.errors);
+    TEST_ASSERT_EQUAL_STRING("connect cancelled", cb.last_error);
+    TEST_ASSERT_FALSE(atomic_load(&slots[0].used));
+}
+
+TEST_CASE("a queued slot closed before its start is freed, not started", "[nimble_gattc]")
+{
+    reset();
+    espos_ble_gatt_connect("AA:BB:CC:DD:EE:01", NULL);
+    st.connect_rc = BLE_HS_EALREADY;
+    TEST_ASSERT_EQUAL_INT(1, espos_ble_gatt_connect("AA:BB:CC:DD:EE:02", NULL));
+    /* The close has marked the slot but not yet taken it off the queue. */
+    atomic_store(&slots[1].closing, true);
+
+    st.connect_rc = 0;
+    int before = st.connect_calls;
+    open_session(0, 7, &slots[0]);
+    TEST_ASSERT_EQUAL_INT(before, st.connect_calls);
+    TEST_ASSERT_FALSE(atomic_load(&slots[1].used));
+    TEST_ASSERT_EQUAL_INT(0, cb.errors);
 }
